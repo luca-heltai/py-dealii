@@ -4,13 +4,11 @@
 
 These are proposed acceptance tests. No project build, execution or CI result is claimed here.
 
-## Binding comparison and Python object tests
+## Binding selection and Python object tests
 
-Before selecting a library, build two small extensions against the same deal.II installation with the same compiler, build type, flags and exported operations. Expose `Triangulation`, `Mapping` through a concrete mapping, `FE_Q` and `DoFHandler` using pybind11 and nanobind in turn. Run identical construction, deletion and garbage collection sequences. Retain the handler after dropping Python references to its dependencies. Check correct destruction and rejection of incompatible objects. A lifetime failure disqualifies a candidate until fixed.
+The [completed comparison](../runtime/cpp/discretization/README.md) records the equivalent probe extensions and their build results. The runtime uses nanobind. Keep the tests for construction, deletion, garbage collection and retention of a handler after dropping Python references to its dependencies.
 
-Record clean build wall time, compiler cache state and module size under identical stripping settings. Repeat the measurements and report variability. Select the library after reviewing correctness and measured costs.
-
-For the selected extension, compare convenience and native construction of the same space. Form a residual and tangent once, call `u.assign(u_new)` and compare against freshly constructed forms at the new values. Repeat through controlled vector writes. Confirm that stale samples are discarded and the same kernel is reused. Reject incompatible assignments without changing the state.
+For the native extension, compare convenience and native construction of the same space. Form a residual and tangent once, call `u.assign(u_new)` and compare against freshly constructed forms at the new values. Repeat through controlled vector writes. Confirm that stale samples are discarded and the same kernel is reused. Reject incompatible assignments without changing the state.
 
 ## M1 — Verify the compiler independently
 

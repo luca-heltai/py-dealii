@@ -88,20 +88,59 @@ namespace py_dealii
         throw std::out_of_range("the DoF index is out of range");
     }
 
-    std::vector<ScalarSlot>
+    using ReportedSlot = std::pair<unsigned int, std::optional<unsigned int>>;
+    using InputList = std::vector<std::pair<std::string, unsigned int>>;
+    using ComponentInput = std::tuple<std::string, unsigned int, unsigned int>;
+
+    std::vector<BasisSlot>
     basis_slots(const std::vector<unsigned int> &codes)
     {
-      std::vector<ScalarSlot> slots;
+      std::vector<BasisSlot> slots;
       for (const auto code : codes)
         {
           if (code > 2)
             throw std::invalid_argument("only 2D scalar basis slots are supported");
-          slots.push_back(static_cast<ScalarSlot>(code));
+          slots.push_back(code == 0 ? BasisSlot::value(0) :
+                                      BasisSlot::gradient(0, code - 1));
         }
       return slots;
     }
 
-    using InputList = std::vector<std::pair<std::string, unsigned int>>;
+    std::vector<BasisSlot>
+    basis_slots(const std::vector<ReportedSlot> &reported)
+    {
+      std::vector<BasisSlot> slots;
+      for (const auto &[component, axis] : reported)
+        slots.push_back({component, axis});
+      return slots;
+    }
+
+    std::vector<ComponentInput>
+    component_inputs(const InputList &inputs)
+    {
+      std::vector<ComponentInput> expanded;
+      for (const auto &[source, index] : inputs)
+        expanded.emplace_back(source, index, 0);
+      return expanded;
+    }
+
+    ScalarFormLayout
+    scalar_layout(const CellFormLayout &form)
+    {
+      const auto convert = [](const std::vector<BasisSlot> &slots) {
+        std::vector<ScalarSlot> converted;
+        for (const auto &slot : slots)
+          {
+            if (slot.component != 0)
+              throw std::invalid_argument("constrained assembly requires scalar slots");
+            converted.push_back(slot.axis ?
+                                  static_cast<ScalarSlot>(*slot.axis + 1) :
+                                  ScalarSlot::value);
+          }
+        return converted;
+      };
+      return {form.rank, convert(form.test_slots), convert(form.trial_slots)};
+    }
 
     struct LibraryClose
     {
@@ -122,51 +161,116 @@ namespace py_dealii
                  const unsigned int rank,
                  const std::vector<unsigned int> &test,
                  const std::vector<unsigned int> &trial,
-                 InputList inputs,
+                 const InputList &inputs,
                  std::vector<double> constants,
                  std::vector<std::vector<double>> coefficients)
-        : layout{rank, basis_slots(test), basis_slots(trial)}
-        , inputs(std::move(inputs))
+        : KernelForm(path, {rank, basis_slots(test), basis_slots(trial)},
+                     component_inputs(inputs), std::move(constants),
+                     std::move(coefficients), false)
+      {}
+
+      static std::shared_ptr<KernelForm>
+      from_components(const std::string &path,
+                      const unsigned int rank,
+                      const std::vector<ReportedSlot> &test,
+                      const std::vector<ReportedSlot> &trial,
+                      const std::vector<ComponentInput> &inputs,
+                      std::vector<double> constants,
+                      std::vector<std::vector<double>> coefficients)
+      {
+        return std::shared_ptr<KernelForm>(
+          new KernelForm(path, {rank, basis_slots(test), basis_slots(trial)},
+                         inputs, std::move(constants), std::move(coefficients),
+                         true));
+      }
+
+      enum class Source { constant, coordinate, value, dx, dy };
+
+      struct Input
+      {
+        Source       source;
+        unsigned int index;
+        unsigned int component;
+      };
+
+      CellFormLayout                   layout;
+      std::vector<Input>               inputs;
+      std::vector<double>              constants;
+      std::vector<std::vector<double>> coefficients;
+      dealii::UpdateFlags              flags = dealii::update_default;
+      Evaluate                         point;
+      const bool                       component_aware;
+
+    private:
+      const std::unique_ptr<void, LibraryClose> library;
+
+      KernelForm(const std::string &path,
+                 CellFormLayout layout,
+                 const std::vector<ComponentInput> &descriptors,
+                 std::vector<double> constants,
+                 std::vector<std::vector<double>> coefficients,
+                 const bool component_aware)
+        : layout(std::move(layout))
         , constants(std::move(constants))
         , coefficients(std::move(coefficients))
+        , component_aware(component_aware)
         , library(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL))
       {
         if (!library)
           throw std::runtime_error(std::string("could not load pointwise kernel: ") +
                                    dlerror());
-        assembly::detail::validate<2>(layout);
+        assembly::detail::validate<2>(this->layout);
         point = symbol<Evaluate>("dealii_ufl_pointwise_v1");
-        const auto input_count  = symbol<Count>("dealii_ufl_input_count_v1")();
+        const auto input_count = symbol<Count>("dealii_ufl_input_count_v1")();
         const auto output_count = symbol<Count>("dealii_ufl_output_count_v1")();
-        const std::size_t expected_outputs =
-          rank == 0 ? 1 : test.size() * (rank == 2 ? trial.size() : 1);
-        if (input_count != this->inputs.size() || output_count != expected_outputs)
+        const auto &form = this->layout;
+        const std::size_t expected_outputs = form.rank == 0 ? 1 :
+          form.test_slots.size() * (form.rank == 2 ? form.trial_slots.size() : 1);
+        if (input_count != descriptors.size() || output_count != expected_outputs)
           throw std::invalid_argument("pointwise kernel buffer sizes do not match the form");
-        for (const auto &[source, index] : this->inputs)
+
+        for (const auto &[source, index, component] : descriptors)
           {
-            if (source == "coordinate" && index < 2)
-              flags |= dealii::update_quadrature_points;
-            else if (source == "constant" && index < this->constants.size())
-              continue;
-            else if (index < this->coefficients.size() && source == "value")
-              flags |= dealii::update_values;
-            else if (index < this->coefficients.size() &&
-                     (source == "dx" || source == "dy"))
-              flags |= dealii::update_gradients;
-            else
-              throw std::invalid_argument("invalid pointwise input source or index");
+            const Input entry = decode(source, index, component);
+            inputs.push_back(entry);
+            switch (entry.source)
+              {
+                case Source::coordinate:
+                  flags |= dealii::update_quadrature_points;
+                  break;
+                case Source::value:
+                  flags |= dealii::update_values;
+                  break;
+                case Source::dx:
+                case Source::dy:
+                  flags |= dealii::update_gradients;
+                  break;
+                case Source::constant:
+                  break;
+              }
           }
       }
 
-      ScalarFormLayout                layout;
-      InputList                       inputs;
-      std::vector<double>             constants;
-      std::vector<std::vector<double>> coefficients;
-      dealii::UpdateFlags             flags = dealii::update_default;
-      Evaluate                        point;
+      Input
+      decode(const std::string &source, const unsigned int index,
+             const unsigned int component) const
+      {
+        if (source == "coordinate" && index < 2 && component == 0)
+          return {Source::coordinate, index, component};
+        if (source == "constant" && index < constants.size() && component == 0)
+          return {Source::constant, index, component};
+        if (index < coefficients.size())
+          {
+            if (source == "value")
+              return {Source::value, index, component};
+            if (source == "dx")
+              return {Source::dx, index, component};
+            if (source == "dy")
+              return {Source::dy, index, component};
+          }
+        throw std::invalid_argument("invalid pointwise input source or index");
+      }
 
-    private:
-      const std::unique_ptr<void, LibraryClose> library;
 
       template <typename Signature>
       Signature
@@ -185,24 +289,34 @@ namespace py_dealii
     {
     public:
       KernelEvaluation(const KernelForm &form,
-                       const DofIndex n_dofs,
+                       const Dofs &dofs,
                        const unsigned int n_q_points)
         : form(form)
         , input(form.inputs.size())
         , fields(form.coefficients.size())
       {
+        const auto n_components = dofs.get_fe().n_components();
         for (std::size_t i = 0; i < fields.size(); ++i)
-          fields[i].values = to_native(form.coefficients[i], n_dofs);
+          {
+            fields[i].values = to_native(form.coefficients[i], dofs.n_dofs());
+            fields[i].component.resize(n_components);
+          }
 
         for (std::size_t i = 0; i < form.inputs.size(); ++i)
           {
-            const auto &[source, index] = form.inputs[i];
-            if (source == "value")
-              fields[index].value_samples.resize(n_q_points);
-            else if (source == "dx" || source == "dy")
-              fields[index].gradient_samples.resize(n_q_points);
-            else if (source == "constant")
+            const auto [source, index, component] = form.inputs[i];
+            if (source == Source::constant)
               input[i] = form.constants[index];
+            else if (source != Source::coordinate)
+              {
+                if (component >= n_components)
+                  throw std::invalid_argument("coefficient component exceeds element value shape");
+                auto &samples = fields[index].component[component];
+                if (source == Source::value)
+                  samples.values.resize(n_q_points);
+                else
+                  samples.gradients.resize(n_q_points);
+              }
           }
       }
 
@@ -211,12 +325,18 @@ namespace py_dealii
       {
         this->values = &values;
         for (auto &field : fields)
-          {
-            if (!field.value_samples.empty())
-              values.get_function_values(field.values, field.value_samples);
-            if (!field.gradient_samples.empty())
-              values.get_function_gradients(field.values, field.gradient_samples);
-          }
+          for (unsigned int component = 0; component < field.component.size();
+               ++component)
+            {
+              auto &samples = field.component[component];
+              if (samples.values.empty() && samples.gradients.empty())
+                continue;
+              const auto &view = values[dealii::FEValuesExtractors::Scalar(component)];
+              if (!samples.values.empty())
+                view.get_function_values(field.values, samples.values);
+              if (!samples.gradients.empty())
+                view.get_function_gradients(field.values, samples.gradients);
+            }
       }
 
       int
@@ -224,23 +344,40 @@ namespace py_dealii
       {
         for (std::size_t i = 0; i < form.inputs.size(); ++i)
           {
-            const auto &[source, index] = form.inputs[i];
-            if (source == "coordinate")
-              input[i] = values->quadrature_point(q)[index];
-            else if (source == "value")
-              input[i] = fields[index].value_samples[q];
-            else if (source == "dx" || source == "dy")
-              input[i] = fields[index].gradient_samples[q][source == "dx" ? 0 : 1];
+            const auto [source, index, component] = form.inputs[i];
+            switch (source)
+              {
+                case Source::coordinate:
+                  input[i] = values->quadrature_point(q)[index];
+                  break;
+                case Source::value:
+                  input[i] = fields[index].component[component].values[q];
+                  break;
+                case Source::dx:
+                case Source::dy:
+                  input[i] = fields[index].component[component]
+                               .gradients[q][source == Source::dx ? 0 : 1];
+                  break;
+                case Source::constant:
+                  break;
+              }
           }
         return form.point(input.data(), out);
       }
 
     private:
+      using Source = KernelForm::Source;
+
+      struct Samples
+      {
+        std::vector<double>               values;
+        std::vector<dealii::Tensor<1, 2>> gradients;
+      };
+
       struct Field
       {
-        Vector                            values;
-        std::vector<double>               value_samples;
-        std::vector<dealii::Tensor<1, 2>> gradient_samples;
+        Vector               values;
+        std::vector<Samples> component;
       };
 
       const KernelForm         &form;
@@ -269,6 +406,9 @@ namespace py_dealii
       const auto &dofs = layout.native();
       const auto quadrature = checked_rule(quadrature_order);
       const auto rank = form.layout.rank;
+      if (!form.component_aware && dofs.get_fe().n_components() != 1)
+        throw std::invalid_argument("scalar assembly requires a scalar finite element");
+      assembly::detail::validate_components(form.layout, dofs.get_fe().n_components());
       double integral = 0.0;
       Vector vector(rank == 1 ? dofs.n_dofs() : 0);
       std::shared_ptr<SparseOperator> matrix;
@@ -280,15 +420,15 @@ namespace py_dealii
         }
 
       dealii::FEValues<2> values(mapping, dofs.get_fe(), quadrature,
-                                scalar_update_flags(form.layout) | form.flags);
-      KernelEvaluation evaluate(form, dofs.n_dofs(), quadrature.size());
+                                basis_update_flags(form.layout) | form.flags);
+      KernelEvaluation evaluate(form, dofs, quadrature.size());
       ScalarCellTensor cell_tensor;
       std::vector<DofIndex> indices(dofs.get_fe().n_dofs_per_cell());
       for (const auto &cell : dofs.active_cell_iterators())
         {
           values.reinit(cell);
           evaluate.prepare(values);
-          assemble_scalar_cell(values, form.layout, evaluate, cell_tensor);
+          assemble_cell(values, form.layout, evaluate, cell_tensor);
           if (rank == 0)
             integral += cell_tensor.functional;
           else
@@ -369,18 +509,20 @@ namespace py_dealii
       const auto &dofs = layout.native();
       if (dofs.get_fe().n_components() != 1)
         throw std::invalid_argument("scalar assembly requires a scalar finite element");
+      if (bilinear.component_aware || linear.component_aware)
+        throw std::invalid_argument("constrained assembly requires scalar kernels");
       const auto quadrature = checked_rule(quadrature_order);
       const auto constraints = make_constraints(dofs, mapping, conditions);
       auto matrix = std::make_shared<SparseOperator>(dofs, constraints->constraints);
       Vector rhs;
-      KernelEvaluation evaluate_matrix(bilinear, dofs.n_dofs(), quadrature.size());
-      KernelEvaluation evaluate_rhs(linear, dofs.n_dofs(), quadrature.size());
+      KernelEvaluation evaluate_matrix(bilinear, dofs, quadrature.size());
+      KernelEvaluation evaluate_rhs(linear, dofs, quadrature.size());
       auto prepare_cell = [&](const dealii::FEValues<2> &values, const auto &) {
         evaluate_matrix.prepare(values);
         evaluate_rhs.prepare(values);
       };
       assemble_scalar_system(dofs, mapping, quadrature, constraints->constraints,
-                             bilinear.layout, linear.layout,
+                             scalar_layout(bilinear.layout), scalar_layout(linear.layout),
                              bilinear.flags | linear.flags, prepare_cell,
                              evaluate_matrix, evaluate_rhs, matrix->entries, rhs);
       return std::make_tuple(matrix, to_list(rhs), constraints);
@@ -440,7 +582,11 @@ namespace py_dealii
                     InputList, std::vector<double>, std::vector<std::vector<double>>>(),
            "path"_a, "rank"_a, "test_slots"_a, "trial_slots"_a, "inputs"_a,
            "constants"_a = std::vector<double>{},
-           "coefficients"_a = std::vector<std::vector<double>>{});
+           "coefficients"_a = std::vector<std::vector<double>>{})
+      .def_static("from_components", &KernelForm::from_components,
+                  "path"_a, "rank"_a, "test_slots"_a, "trial_slots"_a, "inputs"_a,
+                  "constants"_a = std::vector<double>{},
+                  "coefficients"_a = std::vector<std::vector<double>>{});
     nb::class_<SparseOperator>(module, "SparseMatrix")
       .def_prop_ro("shape", [](const SparseOperator &matrix) {
         return std::make_tuple(matrix.entries.m(), matrix.entries.n());

@@ -19,10 +19,16 @@ These decisions define the target behavior. The [verification plan](verification
 | ID | Accepted direction | Work packages |
 | --- | --- | --- |
 | D1 — Python objects | Pass mesh, space and field objects directly to UFL. Support construction from native deal.II objects as well as convenience factories. Preserve symbolic identity across `u.assign(...)` and control writable vector access. | P01, P04, P06 |
-| D2 — Build and distribution | Ship a pure Python compiler and a separately installable runtime. Compare pybind11 and nanobind on the same four native objects before selecting one. | P00, P03, P04, P11 |
+| D2 — Build and distribution | Ship a pure Python compiler and a separately installable runtime. Use nanobind for the runtime extension. | P00, P03, P04, P11 |
 | D3 — Kernel generation | Emit a reusable header templated on the numeric type. Provide scalar and batched evaluation from the outset. Generate the full pointwise tangent or its directional action on request. | P02, P03, P06, P10 |
 | D4 — Integration and constraints | Choose quadrature automatically for polynomial integrands on affine cells. Document the fallback and always allow an explicit rule. Use numeric boundary IDs and `"on_boundary"`. Retain the full system size with accessible constraints. | P04, P07, P08 |
 | D5 — Solution | Start with UMFPACK and use Newton with residual backtracking for intrinsic 2D hyperelasticity. Update the supplied field and return a `SolveReport`. Raise an exception carrying the report on failure by default. | P08, P09, P11 |
+
+### D2 binding library decision
+
+Use **nanobind** for the native Python extension. The [binding comparison](../runtime/cpp/discretization/README.md) exercised the same constructors and ownership checks for `Triangulation`, `MappingQ1`, `FE_Q` and `DoFHandler` under pybind11 and nanobind. Both passed on Linux AMD64 with deal.II 9.8.0 and 9.9.0-pre.
+
+In the serial repeat with deal.II 9.8.0, nanobind compiled in 16.59 s and produced a 287,128-byte unstripped extension. Pybind11 took 24.14 s and produced a 424,552-byte extension. The development-build results were close. These measurements cover the four 2D bindings. Production lifetime and installation checks remain part of the runtime test suite.
 
 ## First configuration
 
@@ -78,7 +84,7 @@ These gates describe integration order. The [work packages](work-packages.md) id
 
 ## Next design review
 
-1. **Native API.** How should Python express dimensions and template parameters? Agree on constructors for existing native objects, identity checks and how to keep referenced objects alive. Define the pybind11 versus nanobind experiment before running it.
+1. **Native API.** How should Python express dimensions and template parameters? Agree on constructors for existing native objects, identity checks and how to keep referenced objects alive. Use the measured nanobind configuration as the starting point.
 2. **Form factorization.** Trace the asymmetric fixture and a vector-valued derivative through the UFL graph. Freeze the slot order, tensor layout and rules for unsupported expressions.
 3. **Generated C++.** Review a minimal header used from a handwritten cell loop. Agree on the calling convention, active lanes, domain errors and manifest versioning. Keep the concrete batched layout provisional until measured.
 4. **Changes to the mesh and data.** Define the writable vector interface, invalidation of sampled coefficients and policy for stale spaces. Separate the initial rejection of stale objects from future solution transfer after refinement.

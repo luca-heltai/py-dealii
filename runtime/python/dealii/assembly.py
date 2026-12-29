@@ -1,4 +1,4 @@
-"""Public serial assembly on two-dimensional scalar Q spaces."""
+"""Public serial assembly on two-dimensional Q spaces."""
 
 from dataclasses import dataclass
 from functools import cache
@@ -135,37 +135,49 @@ def _reference_space(bound):
     return FunctionSpace(bound.mesh, "Q", 1)
 
 
-def _check_spaces(prepared, reference_space):
+def _check_spaces(prepared, reference_space, *, allow_vector=False):
     if prepared.mesh is not reference_space.mesh:
         raise ValueError("All forms must be defined on the same mesh")
-    if reference_space.ufl_element().reference_value_shape:
-        raise ValueError("Native assembly currently supports only scalar Q spaces")
+    if not allow_vector and reference_space.ufl_element().reference_value_shape:
+        raise ValueError("Constrained assembly currently supports only scalar Q spaces")
     spaces = [prepared.test_space, prepared.trial_space, *(c.space for c in prepared.coefficients)]
     for space in spaces:
         if space is not None and space.dof_handler is not reference_space.dof_handler:
-            raise ValueError("All fields and form arguments must use the same scalar DoF handler")
+            raise ValueError("All fields and form arguments must use the same DoF handler")
 
 
-def _native_kernel(prepared):
+def _native_kernel(prepared, *, component_aware=False):
     pointwise = prepared.pointwise
 
     def basis_slot(slot):
         return 0 if slot.quantity == "value" else 1 + slot.axis
 
+    def component_slot(slot):
+        component = slot.component[0] if slot.component else 0
+        return component, slot.axis
+
     inputs = []
     for index, inp in enumerate(pointwise.inputs):
+        component = 0
         if inp.source == "constant":
-            inputs.append(("constant", index))
+            source, operand = "constant", index
         elif inp.source == "coordinate":
-            inputs.append(("coordinate", inp.slot.component[0]))
+            source, operand = "coordinate", inp.slot.component[0]
         else:
             source = ("value", "dx", "dy")[basis_slot(inp.slot)]
-            inputs.append((source, inp.number))
-    return _native().KernelForm(
+            operand = inp.number
+            component, _ = component_slot(inp.slot)
+        inputs.append((source, operand, component) if component_aware
+                      else (source, operand))
+
+    kernel_type = _native().KernelForm
+    constructor = kernel_type.from_components if component_aware else kernel_type
+    describe_slot = component_slot if component_aware else basis_slot
+    return constructor(
         str(prepared.kernel.path),
         pointwise.rank,
-        [basis_slot(s) for s in pointwise.test_slots],
-        [basis_slot(s) for s in pointwise.trial_slots],
+        [describe_slot(s) for s in pointwise.test_slots],
+        [describe_slot(s) for s in pointwise.trial_slots],
         inputs,
         prepared.constant_inputs.tolist(),
         [c.values.tolist() for c in prepared.coefficients],
@@ -173,7 +185,7 @@ def _native_kernel(prepared):
 
 
 def assemble(form, *, quadrature=None, cache_dir=None, compiler="c++"):
-    """Assemble a raw scalar functional, vector or matrix.
+    """Assemble a raw functional, vector or matrix.
 
     Default rules use a conservative polynomial degree bound for affine
     cells. Other integrands use two extra points per direction beyond the
@@ -182,9 +194,10 @@ def assemble(form, *, quadrature=None, cache_dir=None, compiler="c++"):
     bound = _bind(form, cache_dir, compiler)
     space = _reference_space(bound)
     prepared = bound.prepare()
-    _check_spaces(prepared, space)
+    _check_spaces(prepared, space, allow_vector=True)
     n = _quadrature_size((bound,), space, quadrature)
-    kernel = _native_kernel(prepared)
+    vector_space = bool(space.ufl_element().reference_value_shape)
+    kernel = _native_kernel(prepared, component_aware=vector_space)
     prepared.validate_layout()
     result = _native().assemble_form(space.dof_handler, space.mesh.mapping, n, kernel)
     return np.asarray(result) if prepared.pointwise.rank == 1 else result

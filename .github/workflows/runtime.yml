@@ -68,4 +68,27 @@ jobs:
             cmake --build "build/$suite"
             ctest --test-dir "build/$suite" --output-on-failure --no-tests=error
           done
+
+          if [[ -d tests/reference ]]; then
+            cmake -S tests/reference -B build/reference -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DPython3_EXECUTABLE="$VIRTUAL_ENV/bin/python"
+            cmake --build build/reference
+            ctest --test-dir build/reference --output-on-failure --no-tests=error
+          fi
+
+          if [[ -f runtime/cpp/discretization/binding_probe.cc ]]; then
+            uv pip install pybind11==3.0.4
+            for binding in pybind11 nanobind; do
+              if [[ "$binding" == pybind11 ]]; then
+                binding_dir=$(python -m pybind11 --cmakedir)
+              else
+                binding_dir=$(python -m nanobind --cmake_dir)
+              fi
+              cmake -S runtime/cpp/discretization -B "build/probe-$binding" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" \
+                "-D${binding}_DIR=$binding_dir" -DPY_DEALII_BINDING="$binding"
+              cmake --build "build/probe-$binding"
+              ctest --test-dir "build/probe-$binding" --output-on-failure --no-tests=error
+            done
+          fi
           CONTAINER

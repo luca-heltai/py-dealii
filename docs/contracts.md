@@ -2,7 +2,7 @@
 
 [Plan](plan.md) · [Work packages](work-packages.md) · [Verification](verification.md)
 
-The [D1–D5 decisions](plan.md) set the required behavior. Concrete signatures, buffer layout and the binding library remain under review.
+The [D1–D5 decisions](plan.md) set the required behavior. The runtime uses nanobind. Concrete signatures and the kernel buffer layout remain under review.
 
 ## 1. Python objects and ownership
 
