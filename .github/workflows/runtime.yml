@@ -1,0 +1,71 @@
+name: Runtime on deal.II 9.8.0
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/runtime.yml
+      - compiler/**
+      - runtime/**
+      - tests/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/runtime.yml
+      - compiler/**
+      - runtime/**
+      - tests/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_IMAGE: ghcr.io/dealii/py-dealii:9.8.0@sha256:e0d23db99af21ba15e79d1ef6c2b367448a6b31b429ebf6f07a3d6e65d814af5
+
+jobs:
+  runtime:
+    if: github.repository == 'dealii/py-dealii'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the published notebook image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker pull "$BASE_IMAGE"
+      - name: Install both packages and run the test suites
+        run: |
+          docker run --rm -i --entrypoint bash -v "$PWD:/source:ro" "$BASE_IMAGE" -se <<'CONTAINER'
+          set -o pipefail
+          workspace=$(mktemp -d)
+          cp -R /source/compiler /source/runtime /source/tests "$workspace/"
+          cd "$workspace"
+          uv venv --python /usr/bin/python3 .test-env
+          source .test-env/bin/activate
+          export CMAKE_BUILD_PARALLEL_LEVEL=2
+          uv pip install ./compiler ./runtime pytest nanobind==2.13.0 fenics-basix==0.12.0
+
+          python -m pytest -q tests/fixtures tests/forms tests/jit tests/model \
+            tests/kernel/test_binding.py tests/integration tests/nonlinear
+
+          cmake -S runtime -B build/runtime -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" \
+            -Dnanobind_DIR="$(python -m nanobind --cmake_dir)" -DBUILD_TESTING=ON
+          cmake --build build/runtime
+          ctest --test-dir build/runtime --output-on-failure --no-tests=error
+
+          for suite in assembly linear action; do
+            cmake -S "tests/$suite" -B "build/$suite" -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build/$suite"
+            ctest --test-dir "build/$suite" --output-on-failure --no-tests=error
+          done
+          CONTAINER

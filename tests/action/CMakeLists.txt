@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(py_dealii_action_tests LANGUAGES CXX)
+find_package(deal.II 9.8 REQUIRED)
+enable_testing()
+add_executable(scalar_action_test scalar_action.cc)
+target_include_directories(scalar_action_test PRIVATE ../../runtime/cpp)
+deal_ii_setup_target(scalar_action_test)
+add_test(NAME action_scalar COMMAND scalar_action_test)
